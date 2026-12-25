@@ -1337,6 +1337,132 @@ sample_order <- c("E57", "E73", "E90", "D1", "D28", "D120")
 region_long$sample <- factor(region_long$sample, levels = rev(sample_order))
 ```
 
+## Stage-specific RNA and RPF detection
+
+Require positive expression in at least two replicates and a stage mean above 0.1 FPKM for RPF or 10 counts for RNA.
+
+```{r rpf_stage_detection, eval=FALSE, echo=TRUE, message=TRUE, warning=TRUE}
+library(readr)
+library(tidyverse)
+library(openxlsx)
+options(scipen = 999)
+
+
+counts <- read_delim("analysis/1_ribo/ribo-date/count/merged_output_1_genes.fpkm",
+                     delim = "\t", escape_double = FALSE, trim_ws = TRUE, col_names = TRUE) %>%
+  column_to_rownames(var = "gene_id")
+colnames(counts) <- gsub("-1_featurecounts$", "", colnames(counts))
+counts_filtered <- counts[rowSums(counts) > 0, ]
+
+
+sample_groups <- gsub("-[1-3]$", "", colnames(counts_filtered)) %>% unique()
+genes_passed_list <- list()
+for (group in sample_groups) {
+  group_cols <- grep(paste0("^", group, "-[1-3]$"), colnames(counts_filtered))
+  group_counts <- counts_filtered[, group_cols]
+  mean_expression <- rowMeans(group_counts)
+  expressed_in_samples <- rowSums(group_counts > 0) >= 2
+  passed_genes <- rownames(group_counts)[mean_expression > 0.1 & expressed_in_samples]
+  genes_passed_list[[group]] <- passed_genes}
+
+
+dir.create("analysis/1_ribo/ribo-result/count", recursive = TRUE, showWarnings = FALSE)
+wb <- createWorkbook()
+for (group in names(genes_passed_list)) {
+  addWorksheet(wb, sheetName = group)
+  writeData(wb, sheet = group, x = data.frame(Gene = genes_passed_list[[group]]))}
+final_genes <- Reduce(intersect, genes_passed_list)
+addWorksheet(wb, sheetName = "All_final_genes")
+writeData(wb, sheet = "All_final_genes", x = data.frame(Gene = final_genes))
+saveWorkbook(wb, file = "analysis/1_ribo/ribo-result/count/count_filter_gene_id.xlsx", overwrite = TRUE)
+```
+
+```{r rna_stage_detection, eval=FALSE, echo=TRUE, message=TRUE, warning=TRUE}
+library(readr)
+library(tidyverse)
+library(openxlsx)
+options(scipen = 999)
+
+
+counts <- read_delim("analysis/1_mrna/mrna-date/count/my_genes.counts",
+                     delim = "\t", escape_double = FALSE, trim_ws = TRUE, col_names = TRUE) %>%
+  column_to_rownames(var = "gene_id")
+colnames(counts) <- gsub("-1_featurecounts$", "", colnames(counts))
+counts_filtered <- counts[rowSums(counts) > 0, ]
+
+
+sample_groups <- gsub("-[1-3]$", "", colnames(counts_filtered)) %>% unique()
+genes_passed_list <- list()
+for (group in sample_groups) {
+  group_cols <- grep(paste0("^", group, "-[1-3]$"), colnames(counts_filtered))
+  group_counts <- counts_filtered[, group_cols]
+  mean_expression <- rowMeans(group_counts)
+  expressed_in_samples <- rowSums(group_counts > 0) >= 2
+  passed_genes <- rownames(group_counts)[mean_expression > 10 & expressed_in_samples]
+  genes_passed_list[[group]] <- passed_genes}
+
+
+dir.create("analysis/1_mrna/mrna-result/count", recursive = TRUE, showWarnings = FALSE)
+wb <- createWorkbook()
+for (group in names(genes_passed_list)) {
+  addWorksheet(wb, sheetName = group)
+  writeData(wb, sheet = group, x = data.frame(Gene = genes_passed_list[[group]]))}
+final_genes <- Reduce(intersect, genes_passed_list)
+addWorksheet(wb, sheetName = "All_final_genes")
+writeData(wb, sheet = "All_final_genes", x = data.frame(Gene = final_genes))
+saveWorkbook(wb, file = "analysis/1_mrna/mrna-result/count/count_filter_gene_id.xlsx", overwrite = TRUE)
+```
+
+## Stage-specific protein detection
+
+Intersect protein entries across stages before mapping the common entries to genes for Fig. 2F. The intersection plot instead uses the genes detected at each stage.
+
+```{r protein_stage_detection, eval=FALSE, echo=TRUE, message=TRUE, warning=TRUE}
+library(dplyr)
+library(openxlsx)
+library(tidyr)
+options(scipen = 300)
+set.seed(822)
+
+
+# Read the published protein matrix
+protein_file <- "analysis/1_protein/protein-data/count/protein_rowdata.xlsx"
+out_dir <- "analysis/1_protein/protein-result/count"
+dir.create(out_dir, recursive = TRUE, showWarnings = FALSE)
+timepoints <- c("E57", "E73", "E90", "D1", "D28", "D120")
+protein_raw <- openxlsx::read.xlsx(protein_file, check.names = FALSE)
+protein <- dplyr::distinct(protein_raw)
+id_cols <- c("Protein_accession", "Gene_ID", "Ensembl_ID")
+
+
+# Require abundance above 5 in at least two of the three replicates
+filtered_proteins_list <- list()
+for (timepoint in timepoints) {
+  sample_names <- paste0(timepoint, "-", 1:3)
+  keep <- rowSums(protein[, sample_names, drop = FALSE] > 5, na.rm = TRUE) >= 2
+  filtered_proteins_list[[timepoint]] <- protein[keep, id_cols, drop = FALSE] }
+common_proteins <- filtered_proteins_list[[1]]
+for (timepoint in timepoints[-1]) {
+  common_proteins <- dplyr::inner_join(common_proteins, filtered_proteins_list[[timepoint]], by = id_cols) }
+filtered_proteins_list[["common"]] <- common_proteins
+openxlsx::write.xlsx(filtered_proteins_list, file.path(out_dir, "filtered_proteins_by_timepoint.xlsx"), overwrite = TRUE)
+
+
+# Export descriptive means separately from the normalization used in Fig. 2F
+protein_common <- protein_raw %>%
+  dplyr::select(-Protein_accession, -Gene_ID) %>%
+  dplyr::filter(Ensembl_ID %in% common_proteins$Ensembl_ID) %>%
+  tidyr::separate_rows(Ensembl_ID, sep = ";") %>%
+  dplyr::filter(!is.na(Ensembl_ID), Ensembl_ID != "") %>%
+  dplyr::group_by(Ensembl_ID) %>%
+  dplyr::summarise(dplyr::across(where(is.numeric), ~ mean(.x, na.rm = TRUE)), .groups = "drop")
+protein_common_mean <- dplyr::select(protein_common, Ensembl_ID)
+for (timepoint in timepoints) {
+  sample_names <- paste0(timepoint, "-", 1:3)
+  protein_common_mean[[timepoint]] <- rowMeans(protein_common[, sample_names, drop = FALSE], na.rm = TRUE) }
+openxlsx::write.xlsx(list(common = protein_common, means = protein_common_mean), file.path(out_dir, "protein_cleandata_mean.xlsx"), overwrite = TRUE)
+```
+
 ## Ribo-seq PCA
 
 ```{r analysis_code_041, eval=FALSE}
@@ -1586,99 +1712,208 @@ sample_distance <- dist(t(protein_matrix), method = "euclidean")
 distance_matrix <- as.matrix(sample_distance)
 ```
 
-## Detected genes by developmental stage
+## Detected genes by developmental stage (Fig. 1G)
 
-```{r analysis_code_049, eval=FALSE}
+```{r analysis_code_049, eval=FALSE, echo=TRUE, message=TRUE, warning=TRUE}
 library(openxlsx)
+library(ggplot2)
 library(tidyverse)
+
+
 my_colors <- c("#4E9DC6", "#4CC09C", "#DDA0D2", "#EDAE51", "#E58E4C", "#B4B4B4")
-bar_colors <- c(RNA = "#4E9DC6", Ribo = "#4CC09C", Protein = "#DDA0D2")
+bar_colors <- c("RNA" = "#4E9DC6", "Ribo" = "#4CC09C", "Protein" = "#DDA0D2")
+
+
 timepoints <- c("E57", "E73", "E90", "D1", "D28", "D120")
+
+
 gene_lists_ribo <- list()
 gene_lists_mrna <- list()
 gene_lists_protein <- list()
+
+
 for (sample in timepoints) {
-    ribo <- read.xlsx("analysis/1_ribo/ribo-result/count/count_filter_gene_id.xlsx", 
-        sheet = sample, rowNames = FALSE)
-    gene_lists_ribo[[sample]] <- ribo$Gene
-    mrna <- read.xlsx("analysis/1_mrna/mrna-result/count/count_filter_gene_id.xlsx", 
-        sheet = sample, rowNames = FALSE)
-    gene_lists_mrna[[sample]] <- mrna$Gene
-    protein <- openxlsx::read.xlsx("analysis/1_protein/protein-result/count/filtered_proteins_by_timepoint.xlsx", 
-        sheet = sample, rowNames = FALSE) %>% dplyr::select(Ensembl_ID) %>% tidyr::separate_rows(Ensembl_ID, sep = ";") %>% 
-        dplyr::mutate(Ensembl_ID = trimws(Ensembl_ID)) %>% dplyr::filter(!is.na(Ensembl_ID), Ensembl_ID != "", Ensembl_ID != 
-        "NA") %>% dplyr::distinct()
-    gene_lists_protein[[sample]] <- protein$Ensembl_ID
-}
+  ribo <- read.xlsx("analysis/1_ribo/ribo-result/count/count_filter_gene_id.xlsx", sheet = sample, rowNames = FALSE)
+  gene_lists_ribo[[sample]] <- ribo$Gene
+
+
+  mrna <- read.xlsx("analysis/1_mrna/mrna-result/count/count_filter_gene_id.xlsx", sheet = sample, rowNames = FALSE)
+  gene_lists_mrna[[sample]] <- mrna$Gene
+
+
+  protein <- openxlsx::read.xlsx("analysis/1_protein/protein-result/count/filtered_proteins_by_timepoint.xlsx",
+                                 sheet = sample, rowNames = FALSE) %>%
+    dplyr::select(Ensembl_ID) %>%
+    tidyr::separate_rows(Ensembl_ID, sep = ";") %>%
+    dplyr::mutate(Ensembl_ID = trimws(Ensembl_ID)) %>%
+    dplyr::filter(!is.na(Ensembl_ID), Ensembl_ID != "", Ensembl_ID != "NA") %>%
+    dplyr::distinct()
+  gene_lists_protein[[sample]] <- protein$Ensembl_ID }
+
+
 gene_lists_ribo <- gene_lists_ribo[timepoints]
 gene_lists_mrna <- gene_lists_mrna[timepoints]
 gene_lists_protein <- gene_lists_protein[timepoints]
+
+
 gene_counts_ribo <- sapply(gene_lists_ribo, length)
 gene_counts_mrna <- sapply(gene_lists_mrna, length)
 gene_counts_protein <- sapply(gene_lists_protein, length)
-df <- rbind(data.frame(Timepoint = timepoints, Group = "Ribo", GeneCount = gene_counts_ribo), data.frame(Timepoint = timepoints, 
-    Group = "RNA", GeneCount = gene_counts_mrna), data.frame(Timepoint = timepoints, Group = "Protein", GeneCount = gene_counts_protein))
+
+
+df <- rbind(
+  data.frame(Timepoint = timepoints, Group = "Ribo", GeneCount = gene_counts_ribo),
+  data.frame(Timepoint = timepoints, Group = "RNA", GeneCount = gene_counts_mrna),
+  data.frame(Timepoint = timepoints, Group = "Protein", GeneCount = gene_counts_protein))
+
+
 df$Timepoint <- factor(df$Timepoint, levels = timepoints)
 df$Group <- factor(df$Group, levels = c("RNA", "Ribo", "Protein"))
+
+
 ymax <- max(df$GeneCount, na.rm = TRUE)
+common_count <- length(Reduce(intersect, c(gene_lists_ribo, gene_lists_mrna)))
+plot <- ggplot(df, aes(x = Timepoint, y = GeneCount, fill = Group)) +
+  geom_bar(stat = "identity", position = position_dodge(width = 0.8), width = 0.7) +
+  geom_text(aes(label = GeneCount), position = position_dodge(width = 0.8), vjust = -0.3, size = 5.5) +
+  geom_hline(yintercept = common_count, linetype = "dashed", colour = "#E58E4C", linewidth = 2)+
+  annotate("text",
+           x = Inf, y = common_count,
+           label = paste(common_count, "common genes"),
+           hjust = 1.02, vjust = -0.5,
+           size = 6, colour = "#E58E4C", fontface = "bold") +
+  scale_fill_manual(values = bar_colors) +
+  scale_y_continuous(limits = c(0, ymax * 1.1), expand = c(0, 0)) +
+  labs(x = NULL, y = "Gene Count") +
+  theme_classic(base_size = 20) +
+  theme(
+    axis.line = element_line(linewidth = 1.2),
+    axis.text = element_text(colour = "black", size = 20),
+    axis.title = element_text(colour = "black", size = 22),
+    legend.text = element_text(colour = "black", size = 20),
+    legend.title = element_blank(),
+    legend.position = "top",
+    legend.justification = "center",
+    plot.margin = margin(t = 5, r = 5, b = 5, l = 5))
+plot
+ggsave("analysis/1_ribo/ribo-result/count/period-counts_optimized.png",
+       plot = plot, width = 8, height = 6, units = "in", dpi = 600)
+ggsave("analysis/1_ribo/ribo-result/count/period-counts_optimized.pdf",
+       plot = plot, width = 8, height = 7, device = cairo_pdf, units = "in", bg = "white")
 ```
 
-## Developmental-stage gene intersections
+## Developmental-stage gene intersections (Supplementary Fig. 1F–H)
 
-```{r analysis_code_050, eval=FALSE}
+```{r analysis_code_050, eval=FALSE, echo=TRUE, message=TRUE, warning=TRUE}
 library(openxlsx)
 library(dplyr)
 library(tidyr)
+library(UpSetR)
+library(ggplot2)
+library(grid)
+
+
 options(scipen = 300)
 set.seed(822)
 timepoints <- c("E57", "E73", "E90", "D1", "D28", "D120")
 omics_order <- c("RNA", "RPF", "Protein")
-time_colors <- c(E57 = "#4E9DC6", E73 = "#4CC09C", E90 = "#DDA0D2", D1 = "#EDAE51", D28 = "#E58E4C", D120 = "#B4B4B4")
+time_colors <- c("E57" = "#4E9DC6", "E73" = "#4CC09C", "E90" = "#DDA0D2", "D1" = "#EDAE51", "D28" = "#E58E4C", "D120" = "#B4B4B4")
 out_dir <- "analysis/1_ribo/ribo-result/count"
 dir.create(out_dir, recursive = TRUE, showWarnings = FALSE)
+
+
 rna_gene_list <- list()
 rpf_gene_list <- list()
 protein_gene_list <- list()
 for (tp in timepoints) {
-    rna_gene_list[[tp]] <- openxlsx::read.xlsx("analysis/1_mrna/mrna-result/count/count_filter_gene_id.xlsx", 
-        sheet = tp) %>% dplyr::select(Gene) %>% dplyr::distinct() %>% dplyr::filter(!is.na(Gene)) %>% dplyr::pull(Gene) %>% 
-        as.character()
-    rpf_gene_list[[tp]] <- openxlsx::read.xlsx("analysis/1_ribo/ribo-result/count/count_filter_gene_id.xlsx", 
-        sheet = tp) %>% dplyr::select(Gene) %>% dplyr::distinct() %>% dplyr::filter(!is.na(Gene)) %>% dplyr::pull(Gene) %>% 
-        as.character()
-    protein_gene_list[[tp]] <- openxlsx::read.xlsx("analysis/1_protein/protein-result/count/filtered_proteins_by_timepoint.xlsx", 
-        sheet = tp) %>% dplyr::select(Ensembl_ID) %>% tidyr::separate_rows(Ensembl_ID, sep = ";") %>% dplyr::mutate(Ensembl_ID = trimws(Ensembl_ID)) %>% 
-        dplyr::filter(!is.na(Ensembl_ID), Ensembl_ID != "", Ensembl_ID != "NA") %>% dplyr::distinct() %>% dplyr::pull(Ensembl_ID) %>% 
-        as.character()
-}
+  rna_gene_list[[tp]] <- openxlsx::read.xlsx("analysis/1_mrna/mrna-result/count/count_filter_gene_id.xlsx", sheet = tp) %>%
+    dplyr::select(Gene) %>% dplyr::distinct() %>% dplyr::filter(!is.na(Gene)) %>% dplyr::pull(Gene) %>% as.character()
+  rpf_gene_list[[tp]] <- openxlsx::read.xlsx("analysis/1_ribo/ribo-result/count/count_filter_gene_id.xlsx", sheet = tp) %>%
+    dplyr::select(Gene) %>% dplyr::distinct() %>% dplyr::filter(!is.na(Gene)) %>% dplyr::pull(Gene) %>% as.character()
+  protein_gene_list[[tp]] <- openxlsx::read.xlsx("analysis/1_protein/protein-result/count/filtered_proteins_by_timepoint.xlsx", sheet = tp) %>%
+    dplyr::select(Ensembl_ID) %>% tidyr::separate_rows(Ensembl_ID, sep = ";") %>%
+    dplyr::mutate(Ensembl_ID = trimws(Ensembl_ID)) %>%
+    dplyr::filter(!is.na(Ensembl_ID), Ensembl_ID != "", Ensembl_ID != "NA") %>%
+    dplyr::distinct() %>% dplyr::pull(Ensembl_ID) %>% as.character() }
 omics_gene_list <- list(RNA = rna_gene_list, RPF = rpf_gene_list, Protein = protein_gene_list)
+
+
 for (omics in omics_order) {
-    upset_df <- UpSetR::fromList(omics_gene_list[[omics]])
-    membership_mat <- as.matrix(upset_df[, timepoints])
-    membership_code <- as.vector(membership_mat %*% 2^(0:5))
-    intersection_df <- as.data.frame(table(membership_code), stringsAsFactors = FALSE) %>% dplyr::transmute(mask = as.integer(membership_code), 
-        gene_count = as.integer(Freq)) %>% dplyr::arrange(dplyr::desc(gene_count), mask) %>% dplyr::mutate(row_id = dplyr::n():1)
-    n_intersections <- nrow(intersection_df)
-    matrix_df <- expand.grid(stage_index = 1:6, row_id = intersection_df$row_id) %>% dplyr::left_join(intersection_df, 
-        by = "row_id") %>% dplyr::mutate(detected = bitwAnd(mask, bitwShiftL(1L, stage_index - 1L)) > 0)
-    segment_df <- matrix_df %>% dplyr::filter(detected) %>% dplyr::group_by(row_id) %>% dplyr::summarise(x_start = min(stage_index), 
-        x_end = max(stage_index), .groups = "drop")
-    total_df <- data.frame(stage_index = 1:6, stage = timepoints, gene_count = colSums(membership_mat))
-    shade_df <- intersection_df %>% dplyr::filter(row_id%%2 == 0)
-    for (file_type in c("pdf", "png")) {
-        output_file <- file.path(out_dir, paste0(omics, "_detected_genes_six_stages_UpSet_vertical.", file_type))
-        grid::pushViewport(grid::viewport(layout = grid::grid.layout(2, 2, widths = c(0.45, 0.55), heights = c(0.18, 
-            0.82))))
-        grid::pushViewport(grid::viewport(layout.pos.row = 1, layout.pos.col = 1))
-        grid::popViewport()
-        grid::pushViewport(grid::viewport(layout.pos.row = 1, layout.pos.col = 2))
-        grid::popViewport()
-        grid::pushViewport(grid::viewport(layout.pos.row = 2, layout.pos.col = 1))
-        grid::popViewport()
-        grid::pushViewport(grid::viewport(layout.pos.row = 2, layout.pos.col = 2))
-        grid::popViewport(2)
-    }
-}
+  upset_df <- UpSetR::fromList(omics_gene_list[[omics]])
+  membership_mat <- as.matrix(upset_df[, timepoints])
+  membership_code <- as.vector(membership_mat %*% 2 ^ (0:5))
+  intersection_df <- as.data.frame(table(membership_code), stringsAsFactors = FALSE) %>%
+    dplyr::transmute(mask = as.integer(membership_code), gene_count = as.integer(Freq)) %>%
+    dplyr::arrange(dplyr::desc(gene_count), mask) %>%
+    dplyr::mutate(row_id = dplyr::n():1)
+  n_intersections <- nrow(intersection_df)
+  matrix_df <- expand.grid(stage_index = 1:6, row_id = intersection_df$row_id) %>%
+    dplyr::left_join(intersection_df, by = "row_id") %>%
+    dplyr::mutate(detected = bitwAnd(mask, bitwShiftL(1L, stage_index - 1L)) > 0)
+  segment_df <- matrix_df %>% dplyr::filter(detected) %>% dplyr::group_by(row_id) %>%
+    dplyr::summarise(x_start = min(stage_index), x_end = max(stage_index), .groups = "drop")
+  total_df <- data.frame(stage_index = 1:6, stage = timepoints, gene_count = colSums(membership_mat))
+  shade_df <- intersection_df %>% dplyr::filter(row_id %% 2 == 0)
+  total_plot <- ggplot2::ggplot(total_df, ggplot2::aes(x = stage_index, y = gene_count, fill = stage)) +
+    ggplot2::geom_col(width = 0.65) +
+    ggplot2::geom_text(ggplot2::aes(label = gene_count), vjust = -0.4, size = 3, family = "Times New Roman") +
+    ggplot2::scale_fill_manual(values = time_colors, guide = "none") +
+    ggplot2::scale_x_continuous(limits = c(0.5, 6.5), breaks = 1:6, labels = timepoints, expand = c(0, 0)) +
+    ggplot2::scale_y_continuous(expand = ggplot2::expansion(mult = c(0, 0.2))) +
+    ggplot2::labs(x = NULL, y = "Detected gene count") + ggplot2::theme_classic(base_size = 11, base_family = "Times New Roman") +
+    ggplot2::theme(axis.text.x = ggplot2::element_blank(), axis.ticks.x = ggplot2::element_blank(), plot.margin = ggplot2::margin(12, 4, 4, 12))
+  matrix_plot <- ggplot2::ggplot(matrix_df, ggplot2::aes(x = stage_index, y = row_id)) +
+    ggplot2::geom_rect(data = shade_df, ggplot2::aes(ymin = row_id - 0.5, ymax = row_id + 0.5),
+                       xmin = 0.5, xmax = 6.5, fill = "#F5F5F5", inherit.aes = FALSE) +
+    ggplot2::geom_point(color = "#E5E5E5", size = 1.8) +
+    ggplot2::geom_segment(data = segment_df, ggplot2::aes(x = x_start, xend = x_end, y = row_id, yend = row_id),
+                          inherit.aes = FALSE, color = "#333333", linewidth = 0.5) +
+    ggplot2::geom_point(data = matrix_df %>% dplyr::filter(detected), color = "#333333", size = 1.8) +
+    ggplot2::scale_x_continuous(limits = c(0.5, 6.5), breaks = 1:6, labels = timepoints, expand = c(0, 0)) +
+    ggplot2::scale_y_continuous(limits = c(0.5, n_intersections + 0.5), expand = c(0, 0)) +
+    ggplot2::labs(x = NULL, y = NULL) + ggplot2::theme_classic(base_size = 11, base_family = "Times New Roman") +
+    ggplot2::theme(axis.text.y = ggplot2::element_blank(), axis.ticks = ggplot2::element_blank(), axis.line = ggplot2::element_blank(),
+                   plot.margin = ggplot2::margin(4, 4, 12, 12))
+  intersection_plot <- ggplot2::ggplot(intersection_df, ggplot2::aes(x = gene_count, y = row_id)) +
+    ggplot2::geom_rect(data = shade_df, ggplot2::aes(ymin = row_id - 0.5, ymax = row_id + 0.5),
+                       xmin = -Inf, xmax = Inf, fill = "#F5F5F5", inherit.aes = FALSE) +
+    ggplot2::geom_col(orientation = "y", width = 0.65, fill = "#333333") +
+    ggplot2::geom_text(ggplot2::aes(label = gene_count), hjust = -0.2, size = 2.7, family = "Times New Roman") +
+    ggplot2::scale_x_continuous(expand = ggplot2::expansion(mult = c(0, 0.2))) +
+    ggplot2::scale_y_continuous(limits = c(0.5, n_intersections + 0.5), expand = c(0, 0)) +
+    ggplot2::labs(x = "Intersection gene count", y = NULL) + ggplot2::theme_classic(base_size = 11, base_family = "Times New Roman") +
+    ggplot2::theme(axis.text.y = ggplot2::element_blank(), axis.ticks.y = ggplot2::element_blank(), axis.line.y = ggplot2::element_blank(),
+                   plot.margin = ggplot2::margin(4, 12, 12, 4))
+  total_grob <- ggplot2::ggplotGrob(total_plot)
+  matrix_grob <- ggplot2::ggplotGrob(matrix_plot)
+  intersection_grob <- ggplot2::ggplotGrob(intersection_plot)
+  left_widths <- grid::unit.pmax(total_grob$widths, matrix_grob$widths)
+  total_grob$widths <- left_widths
+  matrix_grob$widths <- left_widths
+  bottom_heights <- grid::unit.pmax(matrix_grob$heights, intersection_grob$heights)
+  matrix_grob$heights <- bottom_heights
+  intersection_grob$heights <- bottom_heights
+  for (file_type in c("pdf", "png")) {
+    output_file <- file.path(out_dir, paste0(omics, "_detected_genes_six_stages_UpSet_vertical.", file_type))
+    if (file_type == "pdf") {
+      grDevices::cairo_pdf(output_file, width = 8, height = 12, family = "Times New Roman") } else {
+      grDevices::png(output_file, width = 8, height = 12, units = "in", res = 600, type = "cairo", bg = "white") }
+    grid::grid.newpage()
+    grid::pushViewport(grid::viewport(layout = grid::grid.layout(2, 2, widths = c(0.45, 0.55), heights = c(0.18, 0.82))))
+    grid::pushViewport(grid::viewport(layout.pos.row = 1, layout.pos.col = 1))
+    grid::grid.draw(total_grob)
+    grid::popViewport()
+    grid::pushViewport(grid::viewport(layout.pos.row = 1, layout.pos.col = 2))
+    grid::grid.text(omics, gp = grid::gpar(fontfamily = "Times New Roman", fontsize = 18, fontface = "bold"))
+    grid::popViewport()
+    grid::pushViewport(grid::viewport(layout.pos.row = 2, layout.pos.col = 1))
+    grid::grid.draw(matrix_grob)
+    grid::popViewport()
+    grid::pushViewport(grid::viewport(layout.pos.row = 2, layout.pos.col = 2))
+    grid::grid.draw(intersection_grob)
+    grid::popViewport(2)
+    grDevices::dev.off() } }
+cat("Intersection plots saved to ", out_dir, "\n")
 ```
 
 # Gene-level differential analysis and translation efficiency
@@ -2848,6 +3083,211 @@ comparison_significance_tbl <- ggpubr::compare_means(TE_log2FC ~ PTR_group, data
     1e-04 ~ "****", padj < 0.001 ~ "***", padj < 0.01 ~ "**", padj < 0.05 ~ "*", TRUE ~ "ns"), y.position = 3, comparison = factor(comparison, 
     levels = valid_comparisons))
 cat("Results saved to: ", out_path, "\n")
+```
+
+## Across-stage variation in RNA, RPF, protein abundance and TE (Fig. 2F)
+
+Compare the six stage means for each gene on the log2 scale. Pair each TE standard deviation with the corresponding RNA, RPF and protein standard deviations and adjust the three signed-rank tests together.
+
+```{r fig2f_variability, eval=FALSE, echo=TRUE, message=TRUE, warning=TRUE}
+library(edgeR)
+library(tidyverse)
+library(openxlsx)
+library(ggpubr)
+options(scipen = 300)
+set.seed(822)
+
+
+protein_path <- "analysis/1_protein/protein-data/count/protein_rowdata.xlsx"
+protein_id_path <- "analysis/1_protein/protein-result/count/filtered_proteins_by_timepoint.xlsx"
+RNA_path <- "analysis/1_mrna/mrna-result/count/count_filter.csv"
+RPF_path <- "analysis/1_ribo/ribo-result/count/count_filter.csv"
+out_path <- "analysis/1_protein/protein-result/count/PTR_TE"
+time_order <- c("E57", "E73", "E90", "D1", "D28", "D120")
+omics_order <- c("RNA", "RPF", "Protein", "TE")
+omics_colors <- c("RNA" = "#4CC09C", "RPF" = "#DDA0D2", "Protein" = "#EDAE51", "TE" = "#E58E4C")
+min_cpm <- 1
+dir.create(out_path, showWarnings = FALSE, recursive = TRUE)
+
+
+protein_raw <- openxlsx::read.xlsx(protein_path, check.names = FALSE)
+protein_id <- openxlsx::read.xlsx(protein_id_path, sheet = "common", check.names = FALSE)
+RNA_raw <- read.csv(RNA_path, row.names = 1, check.names = FALSE)
+RPF_raw <- read.csv(RPF_path, row.names = 1, check.names = FALSE)
+colnames(RNA_raw) <- gsub("\\.", "-", colnames(RNA_raw))
+colnames(RPF_raw) <- gsub("\\.", "-", colnames(RPF_raw))
+rownames(RNA_raw) <- stringr::str_remove(stringr::str_trim(rownames(RNA_raw)), "\\.\\d+$")
+rownames(RPF_raw) <- stringr::str_remove(stringr::str_trim(rownames(RPF_raw)), "\\.\\d+$")
+
+
+protein_id <- protein_id %>%
+  tidyr::separate_rows(Ensembl_ID, sep = ";") %>%
+  dplyr::transmute(
+    Ensembl_ID = stringr::str_remove(
+      stringr::str_replace_all(stringr::str_trim(Ensembl_ID), "\\s+", ""),
+      "\\.\\d+$")) %>%
+  dplyr::filter(!is.na(Ensembl_ID), Ensembl_ID != "", Ensembl_ID != "NA") %>%
+  dplyr::distinct(Ensembl_ID)
+protein_clean <- protein_raw %>%
+  dplyr::select(-Protein_accession, -Gene_ID) %>%
+  dplyr::mutate(
+    Ensembl_ID = stringr::str_replace_all(stringr::str_trim(Ensembl_ID), "\\s+", ""),
+    id_count = stringr::str_count(Ensembl_ID, ";") + 1) %>%
+  dplyr::mutate(dplyr::across(-c(Ensembl_ID, id_count), ~ as.numeric(.x) / id_count)) %>%
+  tidyr::separate_rows(Ensembl_ID, sep = ";") %>%
+  dplyr::mutate(Ensembl_ID = stringr::str_remove(stringr::str_trim(Ensembl_ID), "\\.\\d+$")) %>%
+  dplyr::filter(!is.na(Ensembl_ID), Ensembl_ID != "", Ensembl_ID != "NA") %>%
+  dplyr::group_by(Ensembl_ID) %>%
+  dplyr::summarise(dplyr::across(-id_count, ~ sum(.x, na.rm = TRUE)), .groups = "drop") %>%
+  tibble::column_to_rownames("Ensembl_ID")
+protein_mat <- as.matrix(protein_clean)
+storage.mode(protein_mat) <- "numeric"
+protein_mat[!is.finite(protein_mat) | protein_mat <= 0] <- NA_real_
+
+
+RNA_dge <- edgeR::DGEList(counts = round(as.matrix(RNA_raw)))
+RNA_dge <- edgeR::calcNormFactors(RNA_dge, method = "TMM")
+RNA_cpm_mat <- edgeR::cpm(RNA_dge, normalized.lib.sizes = TRUE, log = FALSE)
+RPF_dge <- edgeR::DGEList(counts = round(as.matrix(RPF_raw)))
+RPF_dge <- edgeR::calcNormFactors(RPF_dge, method = "TMM")
+RPF_cpm_mat <- edgeR::cpm(RPF_dge, normalized.lib.sizes = TRUE, log = FALSE)
+RNA_log2_mat <- log2(RNA_cpm_mat + 1)
+RPF_log2_mat <- log2(RPF_cpm_mat + 1)
+protein_log2_mat <- log2(protein_mat)
+protein_sample_median <- apply(protein_log2_mat, 2, stats::median, na.rm = TRUE)
+protein_global_median <- stats::median(protein_sample_median, na.rm = TRUE)
+protein_log2_norm_mat <- sweep(protein_log2_mat, 2, protein_sample_median - protein_global_median, FUN = "-")
+
+
+RNA_stage_cpm_mat <- matrix(NA_real_, nrow = nrow(RNA_cpm_mat), ncol = length(time_order), dimnames = list(rownames(RNA_cpm_mat), time_order))
+RPF_stage_cpm_mat <- matrix(NA_real_, nrow = nrow(RPF_cpm_mat), ncol = length(time_order), dimnames = list(rownames(RPF_cpm_mat), time_order))
+RNA_stage_log2_mat <- matrix(NA_real_, nrow = nrow(RNA_log2_mat), ncol = length(time_order), dimnames = list(rownames(RNA_log2_mat), time_order))
+RPF_stage_log2_mat <- matrix(NA_real_, nrow = nrow(RPF_log2_mat), ncol = length(time_order), dimnames = list(rownames(RPF_log2_mat), time_order))
+protein_stage_log2_mat <- matrix(NA_real_, nrow = nrow(protein_log2_norm_mat), ncol = length(time_order), dimnames = list(rownames(protein_log2_norm_mat), time_order))
+for (timepoint in time_order) {
+  RNA_cols <- grep(paste0("^", timepoint, "-"), colnames(RNA_cpm_mat), value = TRUE)
+  RPF_cols <- grep(paste0("^", timepoint, "-"), colnames(RPF_cpm_mat), value = TRUE)
+  protein_cols <- grep(paste0("^", timepoint, "-"), colnames(protein_log2_norm_mat), value = TRUE)
+  RNA_stage_cpm_mat[, timepoint] <- rowMeans(RNA_cpm_mat[, RNA_cols, drop = FALSE], na.rm = TRUE)
+  RPF_stage_cpm_mat[, timepoint] <- rowMeans(RPF_cpm_mat[, RPF_cols, drop = FALSE], na.rm = TRUE)
+  RNA_stage_log2_mat[, timepoint] <- rowMeans(RNA_log2_mat[, RNA_cols, drop = FALSE], na.rm = TRUE)
+  RPF_stage_log2_mat[, timepoint] <- rowMeans(RPF_log2_mat[, RPF_cols, drop = FALSE], na.rm = TRUE)
+  protein_stage_log2_mat[, timepoint] <- rowMeans(protein_log2_norm_mat[, protein_cols, drop = FALSE], na.rm = TRUE) }
+RNA_stage_cpm_mat[!is.finite(RNA_stage_cpm_mat)] <- NA_real_
+RPF_stage_cpm_mat[!is.finite(RPF_stage_cpm_mat)] <- NA_real_
+RNA_stage_log2_mat[!is.finite(RNA_stage_log2_mat)] <- NA_real_
+RPF_stage_log2_mat[!is.finite(RPF_stage_log2_mat)] <- NA_real_
+protein_stage_log2_mat[!is.finite(protein_stage_log2_mat)] <- NA_real_
+common_genes <- Reduce(intersect, list(protein_id$Ensembl_ID, rownames(protein_stage_log2_mat), rownames(RNA_stage_log2_mat), rownames(RPF_stage_log2_mat)))
+protein_stage_log2_mat <- protein_stage_log2_mat[common_genes, time_order, drop = FALSE]
+RNA_stage_cpm_mat <- RNA_stage_cpm_mat[common_genes, time_order, drop = FALSE]
+RPF_stage_cpm_mat <- RPF_stage_cpm_mat[common_genes, time_order, drop = FALSE]
+RNA_stage_log2_mat <- RNA_stage_log2_mat[common_genes, time_order, drop = FALSE]
+RPF_stage_log2_mat <- RPF_stage_log2_mat[common_genes, time_order, drop = FALSE]
+keep_genes <- rowSums(is.finite(protein_stage_log2_mat)) == length(time_order) &
+  rowSums(is.finite(RNA_stage_log2_mat)) == length(time_order) &
+  rowSums(is.finite(RPF_stage_log2_mat)) == length(time_order) &
+  rowSums(is.finite(RNA_stage_cpm_mat) & RNA_stage_cpm_mat >= min_cpm) == length(time_order) &
+  rowSums(is.finite(RPF_stage_cpm_mat) & RPF_stage_cpm_mat >= min_cpm) == length(time_order)
+protein_stage_log2_mat <- protein_stage_log2_mat[keep_genes, , drop = FALSE]
+RNA_stage_log2_mat <- RNA_stage_log2_mat[keep_genes, , drop = FALSE]
+RPF_stage_log2_mat <- RPF_stage_log2_mat[keep_genes, , drop = FALSE]
+TE_stage_log2_mat <- RPF_stage_log2_mat - RNA_stage_log2_mat
+
+
+variability_df <- data.frame(
+  gene_id = rownames(RNA_stage_log2_mat),
+  RNA = apply(RNA_stage_log2_mat, 1, stats::sd),
+  RPF = apply(RPF_stage_log2_mat, 1, stats::sd),
+  Protein = apply(protein_stage_log2_mat, 1, stats::sd),
+  TE = apply(TE_stage_log2_mat, 1, stats::sd))
+variability_long_df <- variability_df %>%
+  tidyr::pivot_longer(cols = dplyr::all_of(omics_order), names_to = "omics", values_to = "variability") %>%
+  dplyr::filter(is.finite(variability), variability >= 0) %>%
+  dplyr::mutate(omics = factor(omics, levels = omics_order))
+variability_data_top <- max(variability_long_df$variability, na.rm = TRUE)
+variability_label_offset <- variability_data_top * 0.035
+variability_summary_tbl <- variability_long_df %>%
+  dplyr::group_by(omics) %>%
+  dplyr::summarise(median_variability = stats::median(variability, na.rm = TRUE),
+                   upper_quartile = stats::quantile(variability, 0.75, na.rm = TRUE),
+                   .groups = "drop") %>%
+  dplyr::mutate(label = sprintf("%.3f", median_variability),
+                label_y = upper_quartile + variability_label_offset)
+significance_pairs <- list(c("RNA", "TE"), c("RPF", "TE"), c("Protein", "TE"))
+variability_significance_list <- list()
+for (i in seq_along(significance_pairs)) {
+  comparison_pair <- significance_pairs[[i]]
+  comparison_df <- variability_df %>%
+    dplyr::select(gene_id, dplyr::all_of(comparison_pair)) %>%
+    tidyr::drop_na()
+  comparison_test <- stats::wilcox.test(comparison_df[[comparison_pair[1]]], comparison_df[[comparison_pair[2]]], paired = TRUE, alternative = "two.sided", exact = FALSE)
+  variability_significance_list[[i]] <- data.frame(
+    comparison = paste0(comparison_pair[2], "_vs_", comparison_pair[1]),
+    group1 = comparison_pair[1],
+    group2 = comparison_pair[2],
+    number = nrow(comparison_df),
+    median_group1 = stats::median(comparison_df[[comparison_pair[1]]]),
+    median_group2 = stats::median(comparison_df[[comparison_pair[2]]]),
+    pvalue = comparison_test$p.value) }
+variability_significance_tbl <- dplyr::bind_rows(variability_significance_list) %>%
+  dplyr::mutate(
+    padj = p.adjust(pvalue, method = "BH"),
+    significance = dplyr::case_when(
+      padj < 0.0001 ~ "****",
+      padj < 0.001 ~ "***",
+      padj < 0.01 ~ "**",
+      padj < 0.05 ~ "*",
+      TRUE ~ "ns"))
+variability_significance_tbl <- variability_significance_tbl %>%
+  dplyr::mutate(
+    y.position = dplyr::case_when(
+      comparison == "TE_vs_Protein" ~ variability_data_top * 1.06,
+      comparison == "TE_vs_RPF" ~ variability_data_top * 1.16,
+      comparison == "TE_vs_RNA" ~ variability_data_top * 1.26))
+variability_panel_top <- max(variability_significance_tbl$y.position) * 1.05
+variability_significance_print_tbl <- variability_significance_tbl %>%
+  dplyr::transmute(comparison, number,
+                   median_group1 = round(median_group1, 3),
+                   median_group2 = round(median_group2, 3),
+                   median_difference = round(median_group2 - median_group1, 3),
+                   pvalue = format(pvalue, scientific = TRUE, digits = 3),
+                   padj = format(padj, scientific = TRUE, digits = 3),
+                   significance)
+print(variability_significance_print_tbl)
+
+
+variability_plot <- ggplot2::ggplot(variability_long_df, ggplot2::aes(x = omics, y = variability, fill = omics)) +
+  ggplot2::geom_violin(width = 0.82, scale = "width", trim = TRUE, alpha = 0.9, color = "black", linewidth = 0.55) +
+  ggplot2::geom_boxplot(width = 0.16, fill = "white", color = "black", linewidth = 0.65, outlier.shape = NA) +
+  ggplot2::geom_text(data = variability_summary_tbl, ggplot2::aes(x = omics, y = label_y, label = label),
+                     inherit.aes = FALSE, color = "black", size = 4.5,
+                     position = ggplot2::position_nudge(x = 0.3)) +
+  ggpubr::stat_pvalue_manual(variability_significance_tbl, label = "significance", xmin = "group1", xmax = "group2",
+                             y.position = "y.position", tip.length = 0.008, bracket.size = 0.65, size = 5,
+                             hide.ns = FALSE) +
+  ggplot2::scale_fill_manual(values = omics_colors, limits = omics_order, drop = FALSE) +
+  ggplot2::scale_x_discrete(limits = omics_order, labels = c("RNA", "RPF", "Protein", "TE")) +
+  ggplot2::scale_y_continuous(breaks = scales::pretty_breaks(n = 6), labels = scales::label_number(accuracy = 0.1),
+                              expand = ggplot2::expansion(mult = c(0.01, 0.01))) +
+  ggplot2::coord_flip(ylim = c(0, variability_panel_top), clip = "off") +
+  ggplot2::labs(x = NULL, y = expression("Across-stage variability (SD on log"[2]*" scale)")) +
+  ggplot2::theme_classic(base_size = 17) +
+  ggplot2::theme(
+    legend.position = "none",
+    axis.title.y = ggplot2::element_text(color = "black", size = 18, margin = ggplot2::margin(r = 12)),
+    axis.text.x = ggplot2::element_text(color = "black", size = 17, margin = ggplot2::margin(t = 7)),
+    axis.text.y = ggplot2::element_text(color = "black", size = 15),
+    axis.line = ggplot2::element_line(color = "black", linewidth = 0.8),
+    axis.ticks = ggplot2::element_line(color = "black", linewidth = 0.7),
+    axis.ticks.length = grid::unit(2.5, "mm"),
+    plot.margin = ggplot2::margin(t = 12, r = 16, b = 10, l = 10))
+print(variability_plot)
+
+
+ggplot2::ggsave(file.path(out_path, "Omics_log2_variability_comparison.png"), plot = variability_plot, width = 7.2, height = 6.2, dpi = 600, bg = "white")
+ggplot2::ggsave(file.path(out_path, "Omics_log2_variability_comparison.pdf"), plot = variability_plot, height = 7, width = 6, device = cairo_pdf, units = "in", bg = "white")
+cat("Panel saved to ", file.path(out_path, "Omics_log2_variability_comparison.png"), "\n")
 ```
 
 ## Mfuzz clustering of RNA-RPF fold-change deviation

@@ -9,7 +9,7 @@ Analysis code supporting the manuscript on transcriptional, translational, and n
 
 ## Data Availability
 
-- Raw RNA-seq and Ribo-seq data have been deposited in the Genome Sequence Archive (GSA) at the National Genomics Data Center (NGDC/CNCB) under GSA accession **`CRA056730`** (https://ngdc.cncb.ac.cn/gsa/browse/CRA056730).
+- Raw RNA-seq and Ribo-seq data have been deposited in the Genome Sequence Archive (GSA) at the National Genomics Data Center (NGDC/CNCB) under BioProject **`PRJCA083547`** and accession **`CRA056730`** (https://ngdc.cncb.ac.cn/gsa/browse/CRA056730).
 - Detailed software versions, reference annotations, and statistical parameters are described in the Methods section of the manuscript.
 
 ## Usage
